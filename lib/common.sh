@@ -35,10 +35,10 @@ fetch_dest() {
 # dest_tip REF: the destination's object for REF (refs/heads/x or refs/tags/x) in the last fetch_dest, or "".
 dest_tip() { srcgit rev-parse -q --verify "refs/dest/${1#refs/}" || true; }
 
-# from_source SHA: true when a source branch or tag contains SHA, i.e. it is the source's own history.
-# A destination commit that isn't is work done only in the destination, which clone-repo never removes.
+# from_source SHA: true when a source branch, tag or fetched PR head contains SHA, i.e. it is the source's
+# own history. A destination commit that isn't is work done only in the destination, which clone-repo never removes.
 # https://git-scm.com/docs/git-for-each-ref (--contains)
-from_source() { [ -n "$(srcgit for-each-ref --contains "$1" --count=1 refs/heads refs/tags 2>/dev/null)" ]; }
+from_source() { [ -n "$(srcgit for-each-ref --contains "$1" --count=1 refs/heads refs/tags refs/source-pr 2>/dev/null)" ]; }
 
 # ref_state SHA REF: how the destination's REF compares with the source's SHA for it.
 #   same      the destination has SHA
@@ -75,16 +75,59 @@ push_ref() {
   if [ -n "$1" ]; then srcgit update-ref "refs/dest/heads/$2" "$1"; else srcgit update-ref -d "refs/dest/heads/$2"; fi
 }
 
+# Footer format appended to copied PR bodies when renumbered and/or squash/rebase-merged.
+# Shared by replay_prs (writing and matching copies) and verify (stripping and matching copies).
+# jq regexes run inside gh's built-in jq (https://cli.github.com/manual/gh_help_formatting).
+SQUASH_NOTE_PREFIX='_Merged in original repository by squash/rebase as '
+SQUASH_SHA_JQ='[(.body // "") | capture("\r?\n\r?\n---\r?\n(?:_Copied from [^\r\n]*_\r?\n)?'"$SQUASH_NOTE_PREFIX"'(?<sha>[0-9a-f]{40})_$").sha] | first // "-"'
+STRIP_FOOTER_JQ='sub("\r?\n\r?\n---\r?\n(?:_Copied from [^\r\n]*_\r?\n'"$SQUASH_NOTE_PREFIX"'[0-9a-f]{40}_|_Copied from [^\r\n]*_|'"$SQUASH_NOTE_PREFIX"'[0-9a-f]{40}_)$"; "")'
+
 # merged_prs_tsv: write the source's merged PRs to $MERGED_PRS, lowest number first, one per line as
-# tab-separated "number merge-SHA head-SHA head-branch base-branch". gh's --jq is a built-in jq
+# tab-separated "number merge-SHA head-SHA head-branch base-branch base-SHA". gh's --jq is a built-in jq
 # (https://cli.github.com/manual/gh_help_formatting). Fields: https://cli.github.com/manual/gh_pr_list
 # Callers read the file instead of a `< <(...)` process substitution, because bash ignores that
 # command's exit status. A failed query has to stop the run, not look like "no PRs".
 merged_prs_tsv() {
   MERGED_PRS="$WORK_DIR/merged_prs.tsv"
   gh pr list --repo "$SOURCE_REPO" --state merged --limit 1000 \
-    --json number,mergeCommit,headRefOid,headRefName,baseRefName \
-    --jq 'sort_by(.number)[] | [.number, .mergeCommit.oid, .headRefOid, .headRefName, .baseRefName] | @tsv' > "$MERGED_PRS"
+    --json number,mergeCommit,headRefOid,headRefName,baseRefName,baseRefOid \
+    --jq 'sort_by(.number)[] | [.number, .mergeCommit.oid, .headRefOid, .headRefName, .baseRefName, (.baseRefOid // "")] | @tsv' > "$MERGED_PRS"
+}
+
+# pr_kind MERGE HEAD: classify how a merged source PR landed in $WORK_DIR/src.git:
+#   merge        regular merge commit (MERGE^2 == HEAD); GitHub marks the replay MERGED
+#   squash       squash or rebase merge (HEAD is not an ancestor of MERGE); replayed and closed with a note
+#   unsupported  MERGE or HEAD is missing from the clone, or HEAD is already an ancestor of MERGE without
+#                a merge commit (for example a local fast-forward push)
+# https://git-scm.com/docs/gitrevisions (^2), https://git-scm.com/docs/git-merge-base (--is-ancestor)
+pr_kind() {
+  local merge="$1" head="$2"
+  from_source "$merge" && from_source "$head" || { echo unsupported; return 0; }
+  if [ "$(srcgit rev-parse -q --verify "$merge^2" 2>/dev/null || true)" = "$head" ]; then echo merge
+  elif ! srcgit merge-base --is-ancestor "$head" "$merge" 2>/dev/null; then echo squash
+  else echo unsupported; fi
+}
+
+# pr_base MERGE HEAD BASE_OID: print the pre-merge base commit to point the base branch at before opening
+# the PR, or fail (return 1) when none is valid. Regular merges always use MERGE^1. Squash and rebase
+# merges prefer BASE_OID when it is a strict ancestor of MERGE and does not already contain HEAD (for a
+# multi-commit rebase, MERGE^1 is the second-to-last rebased commit, whereas BASE_OID is the base before
+# the whole sequence), falling back to MERGE^1 otherwise.
+pr_base() {
+  local merge="$1" head="$2" base_oid="${3:-}" cand
+  if [ "$(pr_kind "$merge" "$head")" = merge ]; then
+    srcgit rev-parse -q --verify "$merge^1" 2>/dev/null
+    return $?
+  fi
+  for cand in "$base_oid" "$(srcgit rev-parse -q --verify "$merge^1" 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    [ "$cand" != "$merge" ] || continue
+    srcgit cat-file -e "$cand^{commit}" 2>/dev/null || continue
+    srcgit merge-base --is-ancestor "$cand" "$merge" 2>/dev/null || continue
+    ! srcgit merge-base --is-ancestor "$head" "$cand" 2>/dev/null || continue
+    echo "$cand"; return 0
+  done
+  return 1
 }
 
 # wait_merged N: poll the destination until PR N shows MERGED. GitHub marks it merged by itself, shortly
