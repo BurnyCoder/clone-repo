@@ -65,7 +65,7 @@ make_source() {
   [[ "$output" == *"has no commits yet"* ]]
   [[ "$output" == *"ALL CHECKS PASSED"* ]]
   [ -z "$(refs "$DEST_GIT_URL")" ]
-  [ "$(calls -- '--default-branch')" -eq 0 ]   # GitHub refuses a default branch on an empty repo (HTTP 422)
+  [ "$(calls '--default-branch')" -eq 0 ]   # GitHub refuses a default branch on an empty repo (HTTP 422)
   # Later the source gets its first commits. The copy is no longer new, but it had no branches, so the
   # source's default branch is set now rather than left to whichever branch GitHub saw first.
   src commit -q --allow-empty -m "Initial commit"
@@ -110,4 +110,70 @@ make_source() {
   run_clone verify
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAIL refs"* ]]
+}
+
+@test "squash-merged PRs are replayed from refs/pull/N/head, closed with the merge SHA, and skipped on re-sync" {
+  make_pr 1 feat/a
+  make_pr 2 feat/b squash
+  make_pr 3 feat/c
+  printf '%s\n' '{"body":"> Originally posted by @alice on 2026-01-01T00:00:00Z\n\nsquash comment"}' > "$STUB_DIR/comments_2.jsonl"
+  merge2="$(awk -F'\t' '$1 == 2 {print $2}' "$STUB_DIR/prs.tsv")"
+  run_clone
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ALL CHECKS PASSED"* ]]
+  [ "$(refs "$DEST_GIT_URL")" = "$(refs "$SOURCE_GIT_URL")" ]
+  [ "$(cut -f1-3 "$STUB_DIR/created.tsv")" = "$(printf '1\tfeat/a\tmain\n2\tfeat/b\tmain\n3\tfeat/c\tmain')" ]
+  [ "$(calls '^api -X PATCH repos/dst-owner/project/pulls/2 -f state=closed$')" -eq 1 ]
+  [ "$(calls '^pr view 2 --repo dst-owner/project')" -eq 0 ]
+  [ "$(calls '^api repos/dst-owner/project/issues/2/comments --input -')" -eq 1 ]
+  grep -q "_Merged in original repository by squash/rebase as ${merge2}_" "$STUB_DIR/patched_bodies.log"
+  # Re-running sync skips the closed squash PR too instead of opening a duplicate.
+  run_clone
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR #2 already in dst-owner/project, skipping"* ]]
+  [ "$(wc -l < "$STUB_DIR/created.tsv")" -eq 3 ]
+}
+
+@test "multi-commit rebase-merged PRs are replayed against the pre-merge base and keep exact commit SHAs" {
+  make_pr 1 feat/a
+  make_pr 2 feat/b rebase
+  make_pr 3 feat/c
+  merge2="$(awk -F'\t' '$1 == 2 {print $2}' "$STUB_DIR/prs.tsv")"
+  run_clone
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ALL CHECKS PASSED"* ]]
+  [ "$(refs "$DEST_GIT_URL")" = "$(refs "$SOURCE_GIT_URL")" ]
+  [ "$(calls '^api -X PATCH repos/dst-owner/project/pulls/2 -f state=closed$')" -eq 1 ]
+  grep -q "_Merged in original repository by squash/rebase as ${merge2}_" "$STUB_DIR/patched_bodies.log"
+  run_clone
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR #2 already in dst-owner/project, skipping"* ]]
+  [ "$(wc -l < "$STUB_DIR/created.tsv")" -eq 3 ]
+}
+
+@test "verify matches squash/rebase PRs as CLOSED and rejects a closed regular merge PR" {
+  make_pr 1 feat/a
+  make_pr 2 feat/b squash
+  run_clone
+  [ "$status" -eq 0 ]
+  IFS=$'\t' read -r _ m1 h1 _ _ _ < <(awk -F'\t' '$1 == 1' "$STUB_DIR/prs.tsv")
+  IFS=$'\t' read -r _ m2 h2 _ _ _ < <(awk -F'\t' '$1 == 2' "$STUB_DIR/prs.tsv")
+  printf '%s\t1\tPR 1\tMERGED\tfeat/a\t%s\tmain\tfalse\t0\t"Body 1"\n%s\t2\tPR 2\tMERGED\tfeat/b\t%s\tmain\tfalse\t0\t"Body 2"\n' \
+    "$m1" "$h1" "$m2" "$h2" > "$STUB_DIR/vprs_source"
+  printf '%s\t1\tPR 1\tMERGED\tfeat/a\t%s\tmain\tfalse\t0\t"Body 1"\n%s\t2\tPR 2\tCLOSED\tfeat/b\t%s\tmain\tfalse\t0\t"Body 2"\n' \
+    "$m1" "$h1" "$m2" "$h2" > "$STUB_DIR/vprs_dest"
+  run_clone verify
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS prs"* ]]
+  [[ "$output" == *"squash/rebase PRs copied as CLOSED"*"#2"* ]]
+  # A regular merge PR copied as CLOSED must fail verify.
+  printf '%s\t1\tPR 1\tCLOSED\tfeat/a\t%s\tmain\tfalse\t0\t"Body 1"\n%s\t2\tPR 2\tCLOSED\tfeat/b\t%s\tmain\tfalse\t0\t"Body 2"\n' \
+    "$m1" "$h1" "$m2" "$h2" > "$STUB_DIR/vprs_dest"
+  run_clone verify
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAIL prs"* ]]
 }

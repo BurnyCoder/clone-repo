@@ -29,20 +29,36 @@ setup() {
 # src ARGS...: run git inside the source repo with a fixed test identity.
 src() { git -C "$SOURCE_GIT_URL" -c user.name=Test -c user.email=test@example.com -c core.autocrlf=false "$@"; }
 
-# make_pr N BRANCH [squash]: add a PR branch with one commit and merge it into main the way GitHub does.
-# Records "N, merge SHA, head SHA, head ref, base ref" in prs.tsv, which the gh stub serves as the
-# source's merged-PR list. The branch is deleted afterwards, like "Delete branch" after a merge.
+# make_pr N BRANCH [squash|rebase]: add a PR branch and merge it into main the way GitHub does.
+# Records "N, merge SHA, head SHA, head ref, base ref, base SHA" in prs.tsv, which the gh stub serves as
+# the source's merged-PR list. Also writes refs/pull/N/head (like GitHub) before deleting the branch.
 make_pr() {
-  local n="$1" ref="$2" head merge
+  local n="$1" ref="$2" mode="${3:-merge}" base_oid head merge
+  base_oid="$(src rev-parse main)"
   src checkout -q -b "$ref"
   echo "$ref" > "$SOURCE_GIT_URL/$n.txt"; src add "$n.txt"; src commit -q -m "Work for PR $n"
+  if [ "$mode" = squash ] || [ "$mode" = rebase ]; then
+    echo "$ref-2" >> "$SOURCE_GIT_URL/$n.txt"; src add "$n.txt"; src commit -q -m "More work for PR $n"
+  fi
   head="$(src rev-parse HEAD)"
+  src update-ref "refs/pull/$n/head" "$head"
   src checkout -q main
-  if [ "${3:-}" = squash ]; then src merge -q --squash "$ref"; src commit -q -m "PR $n squashed"
-  else src merge -q --no-ff -m "Merge pull request #$n from src-owner/$ref" "$ref"; fi
+  if [ "$mode" = squash ]; then
+    src merge -q --squash "$ref"; src commit -q -m "PR $n squashed"
+  elif [ "$mode" = rebase ]; then
+    # Rebase onto main with a different committer identity, producing new commit SHAs like GitHub's
+    # "Rebase and merge" button (so head is not an ancestor of the rebased tip).
+    local c rebased="$base_oid"
+    for c in $(src rev-list --reverse "$base_oid..$head"); do
+      rebased="$(src -c committer.name=GitHub -c committer.email=noreply@github.com commit-tree "$c^{tree}" -p "$rebased" -m "$(src log -1 --format=%B "$c")")"
+    done
+    src reset -q --hard "$rebased"
+  else
+    src merge -q --no-ff -m "Merge pull request #$n from src-owner/$ref" "$ref"
+  fi
   merge="$(src rev-parse HEAD)"
   src branch -q -D "$ref"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$merge" "$head" "$ref" main >> "$STUB_DIR/prs.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$merge" "$head" "$ref" main "$base_oid" >> "$STUB_DIR/prs.tsv"
 }
 
 # dest_commit BRANCH MSG: commit straight into dest.git on BRANCH (started from main if it doesn't exist),
@@ -66,4 +82,4 @@ refs() { git ls-remote "$1" | grep -E 'refs/(heads|tags)/' | sort; }
 run_clone() { run bash "$ROOT/clone-repo.sh" "$@"; }
 
 # calls PATTERN: number of recorded gh calls matching an extended regex.
-calls() { grep -cE "$1" "$STUB_DIR/calls.log" || true; }
+calls() { grep -cE -- "$1" "$STUB_DIR/calls.log" || true; }
