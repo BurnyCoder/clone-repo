@@ -11,13 +11,16 @@
 #     from SECRETS_ENV_FILE).
 # Source refs are those of the bare clone, i.e. the source as it was when this run started.
 
-# PR_FIELDS / PRS_JQ: one tab-separated line per PR: merge commit ("-" if unmerged), number, then the
-# fields that must match. tostring keeps @tsv happy; tojson keeps a body on one line.
+# PR_FIELDS / PRS_JQ: one tab-separated line per PR: merge commit (or squash/rebase SHA from the copy
+# footer when CLOSED, else "-"), number, then the fields that must match. tostring keeps @tsv happy;
+# tojson keeps a body on one line.
 # https://cli.github.com/manual/gh_pr_list , https://jqlang.org/manual/ (@tsv, tojson, sub)
 PR_FIELDS=number,mergeCommit,title,state,headRefName,headRefOid,baseRefName,isDraft,comments,body
-PRS_JQ='sort_by(.number)[] | [(.mergeCommit.oid // "-"), (.number | tostring), .title, .state, .headRefName,
+PRS_JQ='sort_by(.number)[] | [
+  (if .state == "MERGED" then (.mergeCommit.oid // "-") elif .state == "CLOSED" then ('"$SQUASH_SHA_JQ"') else "-" end),
+  (.number | tostring), .title, .state, .headRefName,
   .headRefOid, .baseRefName, (.isDraft | tostring), (.comments | length | tostring),
-  ((.body // "") | sub("\n\n---\n_Copied from [^\n]*_$"; "") | tojson)] | @tsv'
+  ((.body // "") | '"$STRIP_FOOTER_JQ"' | tojson)] | @tsv'
 
 # report NAME A B: PASS if files A and B are equal, else FAIL with the diff (< source, > destination).
 report() {
@@ -47,16 +50,29 @@ verify_refs() {
 }
 
 # verify_prs: match each source PR to its copy by merge commit, then compare everything but the number.
+# Squash/rebase source PRs are expected as CLOSED in the destination (GitHub only marks merged when head
+# is in base) with their merge SHA in the body footer; regular merge PRs must still be MERGED.
 verify_prs() {
-  local s="$WORK_DIR/source_prs.txt" d="$WORK_DIR/dest_prs.txt" renumbered own
+  local s="$WORK_DIR/source_prs.txt" d="$WORK_DIR/dest_prs.txt" renumbered own squashed="" line m num title state href hoid rest
   gh pr list --repo "$SOURCE_REPO" --state all --limit 1000 --json "$PR_FIELDS" --jq "$PRS_JQ" > "$s"
   gh pr list --repo "$DEST_REPO" --state all --limit 1000 --json "$PR_FIELDS" --jq "$PRS_JQ" > "$d"
+  : > "$s.expected"
+  while IFS= read -r line; do
+    IFS=$'\t' read -r m num title state href hoid rest <<< "$line"
+    if [ -n "${hoid:-}" ] && [ "$(pr_kind "$m" "$hoid")" = squash ]; then
+      squashed+=" #$num"
+      printf '%s\t%s\t%s\tCLOSED\t%s\t%s\t%s\n' "$m" "$num" "$title" "$href" "$hoid" "$rest" >> "$s.expected"
+    else
+      printf '%s\n' "$line" >> "$s.expected"
+    fi
+  done < "$s"
   # awk 'NR==FNR' reads the first file into a table, then filters the second against it.
-  cut -f1,3- "$s" | sort > "$s.cmp"
-  awk -F'\t' 'NR==FNR {k[$1]; next} $1 != "-" && ($1 in k)' "$s" "$d" | cut -f1,3- | sort > "$d.cmp"
+  cut -f1,3- "$s.expected" | sort > "$s.cmp"
+  awk -F'\t' 'NR==FNR {k[$1]; next} $1 != "-" && ($1 in k)' "$s.expected" "$d" | cut -f1,3- | sort > "$d.cmp"
   report prs "$s.cmp" "$d.cmp"
-  renumbered="$(awk -F'\t' 'NR==FNR {n[$1] = $2; next} ($1 in n) && n[$1] != $2 {printf " #%s->#%s", n[$1], $2}' "$s" "$d")"
-  own="$(awk -F'\t' 'NR==FNR {k[$1]; next} $1 == "-" || !($1 in k) {printf " #%s", $2}' "$s" "$d")"
+  renumbered="$(awk -F'\t' 'NR==FNR {n[$1] = $2; next} ($1 in n) && n[$1] != $2 {printf " #%s->#%s", n[$1], $2}' "$s.expected" "$d")"
+  own="$(awk -F'\t' 'NR==FNR {k[$1]; next} $1 == "-" || !($1 in k) {printf " #%s", $2}' "$s.expected" "$d")"
+  [ -z "$squashed" ] || log "INFO squash/rebase PRs copied as CLOSED (GitHub only marks merged when head is in base):$squashed"
   [ -z "$renumbered" ] || log "INFO renumbered copies (source -> destination):$renumbered"
   [ -z "$own" ] || log "INFO PRs only in $DEST_REPO (left alone):$own"
 }

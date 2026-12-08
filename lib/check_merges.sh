@@ -1,20 +1,25 @@
-# lib/check_merges.sh: phase 3. Every merged PR must have a real merge commit to replay.
-# Global context: replay_prs ends each PR by pushing the source's merge commit. GitHub then sees the PR
-# head inside the base branch and marks the PR merged. That only works when the merge commit's second
-# parent is the PR head, which is what "Create a merge commit" produces. Squash and rebase merges make
-# new commits that don't contain the head
-# (https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/about-pull-request-merges).
+# lib/check_merges.sh: phase 3. Every merged PR must have the commits needed to replay it.
+# Global context: regular merge commits (MERGE^2 == HEAD) replay as MERGED when replay_prs pushes MERGE.
+# Squash and rebase merges make new commits that don't contain HEAD
+# (https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/about-pull-request-merges),
+# so replay_prs opens them from refs/pull/N/head against the pre-merge base, pushes the real squash or
+# rebased commit(s), and closes them with a footer naming the merge SHA. Any PR whose commits or base
+# can't be resolved is refused here before the destination is created.
 
-# check_merges: stop with the PR numbers that weren't merged with a merge commit, or log OK.
+# check_merges: verify every merged PR can be replayed (merge commit or squash/rebase), or stop.
 check_merges() {
-  log "== check_merges: were all PRs merged with a merge commit?"
-  local n merge head bad=""
+  log "== check_merges: can every merged PR be replayed?"
+  local n merge head base_oid kind bad="" squashed=""
   merged_prs_tsv
-  while IFS=$'\t' read -r n merge head _ _; do
-    # <sha>^2 is a commit's second parent (https://git-scm.com/docs/gitrevisions). It doesn't exist for
-    # single-parent squash/rebase commits, or when the merge commit isn't in any branch.
-    [ "$(srcgit rev-parse -q --verify "$merge^2" || true)" = "$head" ] || bad+=" #$n"
+  while IFS=$'\t' read -r n merge head _ _ base_oid; do
+    kind="$(pr_kind "$merge" "$head")"
+    if [ "$kind" = unsupported ] || ! pr_base "$merge" "$head" "$base_oid" > /dev/null; then
+      bad+=" #$n"
+    elif [ "$kind" = squash ]; then
+      squashed+=" #$n"
+    fi
   done < "$MERGED_PRS"
-  [ -z "$bad" ] || die "not supported yet:$bad merged by squash or rebase (no merge commit to replay). See docs/roadmap.md"
+  [ -z "$bad" ] || die "not supported yet:$bad missing merge/head commit or unsupported merge type. See docs/roadmap.md"
+  [ -z "$squashed" ] || log "INFO squash/rebase PRs will be replayed as CLOSED with a note naming their merge SHA:$squashed"
   log "check_merges: OK"
 }

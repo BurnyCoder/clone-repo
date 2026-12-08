@@ -20,6 +20,8 @@ field() { sed -E "s/.*\"$1\":\"([^\"]*)\".*/\1/" "$2"; }
 input_file() { local prev=""; for a in "$@"; do [ "$prev" = --input ] && { echo "$a"; return; }; prev="$a"; done; }
 # merged SHA BASE: true when commit SHA is reachable from branch BASE in the destination bare repo.
 merged() { git -C "$DEST_GIT_URL" merge-base --is-ancestor "$1" "refs/heads/$2" 2>/dev/null; }
+# closed N: true when PR N was closed via PATCH -f state=closed.
+closed() { grep -qx "$1" "$S/closed_prs" 2>/dev/null; }
 
 case "$args" in
   # preflight: number of issues in the source (tests write issue_count to simulate some).
@@ -29,12 +31,17 @@ case "$args" in
   # merged_prs_tsv: number, merge commit, head SHA, head ref, base ref (written by make_pr in helpers).
   # (tests touch fail_merged_list to simulate a network/API error on this call)
   "pr list --repo $SOURCE_REPO --state merged"*) [ ! -f "$S/fail_merged_list" ] || exit 1; cat "$S/prs.tsv" 2>/dev/null || true ;;
-  # replay_prs: merge commits of the destination's merged PRs. Like GitHub, a PR's merge commit is the
-  # first merge on its base branch that brought its head in (the oldest merge on the ancestry path).
+  # replay_prs: merge commits already copied into the destination (merged PRs by real merge commit, plus
+  # closed squash/rebase copies by the SHA in their patched footer).
   # https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---ancestry-pathltcommitgt
-  "pr list --repo $DEST_REPO --state merged"*)
-    while IFS=$'\t' read -r _ _ base sha; do
-      git -C "$DEST_GIT_URL" rev-list --ancestry-path --merges --reverse "$sha..refs/heads/$base" 2>/dev/null | sed -n 1p
+  "pr list --repo $DEST_REPO --state all"*"state,mergeCommit,body"*)
+    while IFS=$'\t' read -r n _ base sha; do
+      if merged "$sha" "$base"; then
+        git -C "$DEST_GIT_URL" rev-list --ancestry-path --merges --reverse "$sha..refs/heads/$base" 2>/dev/null | sed -n 1p
+      elif closed "$n"; then
+        awk -F'\t' -v n="$n" '$1 == n {line = $2} END {print line}' "$S/patched_bodies.log" 2>/dev/null \
+          | sed -nE 's/.*_Merged in original repository by squash\/rebase as ([0-9a-f]{40})_.*/\1/p'
+      fi
     done < "$S/created.tsv" | tr '\n' ' '; echo ;;
   # verify: one TSV line per PR, built by gh's jq in the real tool; tests write vprs_source / vprs_dest.
   "pr list --repo $SOURCE_REPO --state all"*"mergeCommit,title"*) cat "$S/vprs_source" 2>/dev/null || true ;;
@@ -54,22 +61,33 @@ case "$args" in
       rm "$S/fail_second_comment"; echo "HTTP 502: Bad Gateway" >&2; exit 1
     fi
     { printf '%s\t' "$n"; cat; echo; } >> "$S/posted_comments.log"; echo '{}' ;;
-  # replay_prs: an open copy left by an earlier run: created PRs with this head branch, not yet merged.
+  # replay_prs: an open copy left by an earlier run: created PRs with this head branch, not yet merged or closed.
   "pr list --repo $DEST_REPO --state open --head "*)
     h="${args#*--head }"; h="${h%% *}"
     while IFS=$'\t' read -r n head base sha; do
-      [ "$head" = "$h" ] && ! merged "$sha" "$base" && echo "$n"
+      [ "$head" = "$h" ] && ! merged "$sha" "$base" && ! closed "$n" && echo "$n"
     done < "$S/created.tsv"; true ;;
-  # replay_prs: the body with a "Copied from" link for a renumbered copy (built by gh's jq in the real tool).
+  # replay_prs: the body with footer note(s) for a renumbered and/or squash/rebase copy (built by gh's jq in the real tool).
   "api repos/$SOURCE_REPO/pulls/"*"--jq {body:"*)
     n="${args#api repos/$SOURCE_REPO/pulls/}"; n="${n%% *}"
-    printf '{"body":"Body of PR %s\\n\\n---\\n_Copied from https://github.com/%s/pull/%s_"}\n' "$n" "$SOURCE_REPO" "$n" ;;
-  # replay_prs: put that body on the copy (recorded, so tests can check which PR got it).
-  "api -X PATCH repos/$DEST_REPO/pulls/"*"--input"*) cat "$(input_file "$@")" >> "$S/patched_bodies.log"; echo '{}' ;;
+    footer=""
+    [[ "$args" != *"_Copied from "* ]] || footer+="\\n_Copied from https://github.com/$SOURCE_REPO/pull/${n}_"
+    if [[ "$args" =~ (_Merged\ in\ original\ repository\ by\ squash/rebase\ as\ [0-9a-f]{40}_) ]]; then
+      footer+="\\n${BASH_REMATCH[1]}"
+    fi
+    printf '{"body":"Body of PR %s\\n\\n---%s"}\n' "$n" "$footer" ;;
+  # replay_prs: close a squash/rebase copy after pushing its commit(s) to the base branch.
+  "api -X PATCH repos/$DEST_REPO/pulls/"*"-f state=closed"*)
+    n="${args#api -X PATCH repos/$DEST_REPO/pulls/}"; n="${n%% *}"
+    echo "$n" >> "$S/closed_prs"; echo '{}' ;;
+  # replay_prs: put that body on the copy (recorded as "N<TAB>json", so tests and stub can check which PR got it).
+  "api -X PATCH repos/$DEST_REPO/pulls/"*"--input"*)
+    n="${args#api -X PATCH repos/$DEST_REPO/pulls/}"; n="${n%% *}"
+    printf '%s\t%s\n' "$n" "$(cat "$(input_file "$@")")" >> "$S/patched_bodies.log"; echo '{}' ;;
   # replay_prs: the source PR's title/body/head/base as JSON.
   "api repos/$SOURCE_REPO/pulls/"*)
     n="${args#api repos/$SOURCE_REPO/pulls/}"; n="${n%% *}"
-    IFS=$'\t' read -r _ _ _ ref base < <(awk -F'\t' -v n="$n" '$1 == n' "$S/prs.tsv")
+    IFS=$'\t' read -r _ _ _ ref base _ < <(awk -F'\t' -v n="$n" '$1 == n' "$S/prs.tsv")
     printf '{"title":"PR %s","body":"Body of PR %s","head":"%s","base":"%s"}\n' "$n" "$n" "$ref" "$base" ;;
   # replay_prs: create a PR in the destination; refuse like GitHub when there is nothing to merge.
   "api repos/$DEST_REPO/pulls "*"--input"*)

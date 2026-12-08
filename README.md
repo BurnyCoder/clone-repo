@@ -20,7 +20,7 @@ Git can copy commits, but not pull requests: those are GitHub objects with their
    3. The PR is opened with the original title and body. GitHub gives it the next free number. In an empty destination that is the original number. If the destination has PRs or issues of its own, it's a higher one, and the copy gets a "Copied from" link to the original.
    4. The **original merge commit** is pushed to the base branch.
 
-   GitHub marks a PR as merged when its head commit reaches the base branch by a push ([hub-merge](https://man.archlinux.org/man/hub-merge.1.en)), so each PR ends up MERGED by the same commit as in the source. A sync knows which PRs are already copied by their merge commits, not their numbers.
+   GitHub marks a PR as merged when its head commit reaches the base branch by a push ([hub-merge](https://man.archlinux.org/man/hub-merge.1.en)), so merge-commit PRs end up MERGED by the same commit as in the source. Squash- and rebase-merged PRs rewrite commits, so GitHub can't mark them MERGED without changing commit SHAs: those are opened from `refs/pull/<N>/head` against the pre-merge base, their real squash/rebased commits are pushed to the base branch, and the PR is closed with a footer naming the merge SHA. A sync knows which PRs are already copied by their merge commits (from `mergeCommit` or the squash/rebase footer), not their numbers.
 3. **The destination's own work.** A destination commit that no source branch or tag contains was made there. clone-repo never deletes or moves a branch that holds one:
    - a branch that exists only in the destination is kept,
    - a branch someone extended there is left at their version,
@@ -34,13 +34,13 @@ GitHub's own migration tool, the [GitHub Enterprise Importer](https://docs.githu
 ## Features
 
 - Commits, branches and tags copied byte for byte (same SHAs), with the default branch set to match the source.
-- Merged PRs recreated with the same title, body, head and base branch, head SHA and merge commit, and shown as merged. They keep their numbers too, until the destination has PRs or issues of its own.
+- Merged PRs recreated with the same title, body, head and base branch, head SHA and merge commit. Merge-commit PRs show as MERGED; squash- and rebase-merged PRs keep the exact commit SHAs and show as CLOSED with a footer naming the merge SHA. They keep their numbers too, until the destination has PRs or issues of its own.
 - PR conversation comments copied in order, each starting with a line naming the original author and time.
 - **Sync:** re-running replays only PRs that aren't copied yet (matched by merge commit) and pushes only branches and tags that changed. A run that stopped half way picks up where it stopped.
 - **Shared destinations:** PRs, branches and commits made in the destination survive every sync.
 - Settings copied when the destination is created: description, issues/projects/wiki toggles, allowed merge methods, delete-branch-on-merge, default branch. Labels are copied with `gh label clone`. An existing destination keeps its own settings and only gets the labels it lacks.
 - Actions secrets set from a local dotenv file through gh's own import (`gh secret set --env-file`), so values never pass through clone-repo or its logs.
-- Preflight refusals: issues, unmerged PRs, fork PRs, numbering gaps, squash/rebase merges, and PRs with reviews, labels, assignees or a milestone. It refuses rather than make a silently incomplete copy.
+- Preflight refusals: issues, unmerged PRs, fork PRs, numbering gaps, PRs with missing merge/head commits or unsupported merge types, and PRs with reviews, labels, assignees or a milestone. It refuses rather than make a silently incomplete copy.
 - `verify` checks every source branch, tag, PR (with its comment count) and label in the destination. It lists the destination's own work as INFO, and different settings and missing secret names as WARN.
 - Timestamped logging to the terminal and to `logs/clone-repo_<timestamp>.log`.
 - Any single phase can be run on its own, for example `./clone-repo.sh verify`.
@@ -99,10 +99,10 @@ To copy secrets, write a file such as `ci.secrets.env` with `NAME=value` lines, 
 | # | Phase | What it does | Writes to GitHub? |
 |---|---|---|---|
 | 1 | `preflight` | Asks GitHub for the source's issues and PRs. It stops with a list of everything that can't be copied exactly yet. | no |
-| 2 | `clone_source` | `git clone --bare` into `work/src.git`. Each run starts fresh. | no |
-| 3 | `check_merges` | Checks that each merged PR's merge commit has the PR head as its second parent, which rules out squash and rebase merges. | no |
+| 2 | `clone_source` | `git clone --bare` into `work/src.git`, plus `refs/pull/*/head` into `refs/source-pr/*` for squash/rebase replays. Each run starts fresh. | no |
+| 3 | `check_merges` | Checks that every merged PR can be replayed (regular merge commit or squash/rebase with its head and pre-merge base available). | no |
 | 4 | `create_target` | Creates the destination with `DEST_VISIBILITY` and the source's description, settings and labels. An existing destination keeps its settings and only gets the source labels it lacks. | yes |
-| 5 | `replay_prs` | Fetches the destination's branches into `work/src.git` (as `refs/dest/*`). Then, for each merged PR that no destination PR has the merge commit of: pushes the base branch and the PR branch, opens the PR (or reuses one an earlier run left open), adds the "Copied from" link if its number differs, copies its comments, pushes the merge commit, waits for MERGED, then deletes the branch. | yes |
+| 5 | `replay_prs` | Fetches the destination's branches into `work/src.git` (as `refs/dest/*`). Then, for each merged PR not yet copied: pushes the pre-merge base and PR head, opens the PR (or reuses one an earlier run left open), adds a "Copied from" and/or squash/rebase footer when needed, copies its comments, pushes the real merge/squash/rebased commit, waits for MERGED (or closes the PR for squash/rebase), then deletes the branch. | yes |
 | 6 | `sync_refs` | In one push, creates or moves each source branch and tag that the destination lacks or still has at older source history, and deletes branches the source deleted after merging their PR. Logs everything it keeps. On a new destination, or an empty copy getting its first commits, it also sets the default branch (an empty source has none to set). | yes |
 | 7 | `copy_secrets` | `gh secret set --env-file` when `SECRETS_ENV_FILE` is set. | yes |
 | 8 | `verify` | Checks every source branch and tag (FAIL if missing or behind), every source PR's copy (FAIL if it differs in anything but its number) and the labels. Logs the destination's own work as INFO, and settings and secrets as WARN. Ends with `ALL CHECKS PASSED`. | no |
@@ -119,9 +119,9 @@ flowchart TB
     direction TB
     preflight --> clone_source --> check_merges --> create_target --> replay_prs --> sync_refs --> copy_secrets --> verify
   end
-  common["lib/common.sh<br/>log, run_logged, GIT, fetch_dest,<br/>ref_state, lease, push_ref,<br/>merged_prs_tsv, wait_merged"] -.- phases
+  common["lib/common.sh<br/>log, run_logged, GIT, fetch_dest,<br/>ref_state, lease, push_ref,<br/>merged_prs_tsv, pr_kind, pr_base, wait_merged"] -.- phases
   src[("Source repo<br/>read only")] -. "gh pr / issue list" .-> preflight
-  src -. "git clone --bare" .-> bare[("work/src.git<br/>source refs + refs/dest/*")]
+  src -. "git clone --bare + refs/pull/*/head" .-> bare[("work/src.git<br/>source refs + refs/source-pr/* + refs/dest/*")]
   dst -. "git fetch (fetch_dest)" .-> bare
   bare -.-> check_merges
   create_target -- "gh repo create / edit,<br/>gh label clone" --> dst[("Destination repo")]
@@ -139,7 +139,7 @@ Each phase is one function in its own file, `lib/<phase>.sh`. Only `clone-repo.s
 
 **Copied exactly:**
 - commits and their SHAs, branches, tags, and the default branch,
-- merged PRs: title, body, head and base branch, head SHA, merge commit and MERGED state, and the number while the destination has no PRs or issues of its own,
+- merged PRs: title, body, head and base branch, head SHA, merge commit and MERGED state for merge-commit PRs (and CLOSED with a footer naming the exact merge SHA for squash/rebase PRs), plus the original number while the destination has no PRs or issues of its own,
 - PR conversation comments: the text, in order (author and time go in a first line, see below),
 - labels,
 - the settings listed under [Features](#features),
@@ -149,14 +149,15 @@ Each phase is one function in its own file, `lib/<phase>.sh`. Only `clone-repo.s
 - PR creation and merge dates are the day of the copy.
 - The merge is credited to the account that ran the copy. So are copied comments, each of which starts with a line such as `> Originally posted by @alice on 2026-01-01T00:00:00Z`.
 - The merge commit messages still name the source owner ("Merge pull request #N from source-owner/branch"), because they are part of the unchanged commits.
+- Squash- and rebase-merged PRs appear as `CLOSED` instead of `MERGED` and end with `_Merged in original repository by squash/rebase as <sha>_`, because GitHub only marks a PR merged when its head commit is reachable from the base branch. Their commit SHAs on the base branch are still exact.
 - In a destination with PRs or issues of its own, a copy's number differs from the original's, and its body ends with `_Copied from <link to the original>_`. References like `#12` inside a copied body still mean the source's numbering.
 
-**Refused by preflight, so the run stops before creating anything:**
+**Refused by preflight / check_merges, so the run stops before creating anything:**
 - issues,
 - open or closed-unmerged PRs,
 - PRs from forks,
 - numbering gaps (deleted issues, discussions),
-- squash or rebase merges,
+- PRs whose merge or head commits are missing from the source or use an unsupported merge type (such as a fast-forward push without a merge commit),
 - PRs with reviews (including inline review comments), labels, assignees or a milestone.
 
 Only the newest 1000 PRs are listed per query, so a larger source is refused for numbering. How these could be supported is in [docs/roadmap.md](docs/roadmap.md).

@@ -26,12 +26,22 @@ source "$BATS_TEST_DIRNAME/helpers.bash"   # plain source: also works with C:/ p
   [ "$(calls '^repo create')" -eq 0 ]
 }
 
-@test "check_merges refuses squash-merged PRs before the destination is created" {
+@test "check_merges accepts merge-commit, squash-merged and rebase-merged PRs" {
   make_pr 1 feat/a
   make_pr 2 feat/b squash
+  make_pr 3 feat/c rebase
+  run_clone clone_source check_merges
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"check_merges: OK"* ]]
+}
+
+@test "check_merges refuses a squash PR whose head ref is missing before the destination is created" {
+  make_pr 1 feat/a
+  make_pr 2 feat/b squash
+  src update-ref -d refs/pull/2/head
   run_clone
   [ "$status" -ne 0 ]
-  [[ "$output" == *"#2"*"squash or rebase"* ]]
+  [[ "$output" == *"#2"* ]]
   [ "$(calls '^repo create')" -eq 0 ]
 }
 

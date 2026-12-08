@@ -119,3 +119,40 @@ source "$BATS_TEST_DIRNAME/helpers.bash"   # plain source: also works with C:/ p
   [ "$(grep -c . "$STUB_DIR/posted_comments.log")" -eq 2 ]         # each comment posted once
   [ "$(grep -n -o -E 'first|second' "$STUB_DIR/posted_comments.log" | tr '\n' ' ')" = "1:first 2:second " ]
 }
+
+@test "a renumbered squash PR gets both footer notes, recovers if stopped half way, and skips on re-sync" {
+  make_pr 1 feat/a
+  run_clone; [ "$status" -eq 0 ]
+  echo 2 >> "$STUB_DIR/dest_prs"                                   # destination opened its own PR #2
+  make_pr 2 feat/b squash
+  merge2="$(awk -F'\t' '$1 == 2 {print $2}' "$STUB_DIR/prs.tsv")"
+  printf '%s\n' '{"body":"first"}' '{"body":"second"}' > "$STUB_DIR/comments_2.jsonl"
+  touch "$STUB_DIR/fail_second_comment"                            # stop half way before closing
+  run_clone
+  [ "$status" -ne 0 ]
+  run_clone
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reusing copy #3, left open by an earlier run"* ]]
+  [ "$(tail -1 "$STUB_DIR/created.tsv" | cut -f1-3)" = "$(printf '3\tfeat/b\tmain')" ]
+  [ "$(grep -c . "$STUB_DIR/posted_comments.log")" -eq 2 ]
+  [ "$(calls '^api -X PATCH repos/dst-owner/project/pulls/3 -f state=closed$')" -eq 1 ]
+  grep -q "_Copied from https://github.com/src-owner/project/pull/2_" "$STUB_DIR/patched_bodies.log"
+  grep -q "_Merged in original repository by squash/rebase as ${merge2}_" "$STUB_DIR/patched_bodies.log"
+  run_clone
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR #2 already in dst-owner/project, skipping"* ]]
+  [ "$(wc -l < "$STUB_DIR/created.tsv")" -eq 2 ]
+}
+
+@test "a squash PR's branch kept in the source and later deleted is removed from the destination too" {
+  make_pr 1 feat/a squash
+  src branch -q feat/a "$(cut -f3 "$STUB_DIR/prs.tsv")"
+  run_clone; [ "$status" -eq 0 ]
+  dest_has feat/a
+  src branch -q -D feat/a
+  run_clone
+  [ "$status" -eq 0 ]
+  run dest_has feat/a
+  [ "$status" -ne 0 ]
+}
