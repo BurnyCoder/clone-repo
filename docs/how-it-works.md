@@ -72,27 +72,28 @@ A destination branch the source doesn't have is deleted only if it is a merged s
 | base branch not changed in the destination | `push_ref` | Replaying needs to move the base, which would drop the destination's own commits there. |
 | no fork PRs | `preflight` | The head branch lives in another repo, and its name can clash with a destination branch. |
 | no reviews/labels/assignees/milestone | `preflight` | The replay sends the title, body and conversation comments only, so these would be lost without notice. |
-| merge commit's second parent = head | `check_merges` | Squash and rebase merges make new commits that don't contain the head, so GitHub would never mark the PR merged. |
+| merge or squash/rebase commits resolvable | `check_merges` | Missing `refs/pull/N/head`, missing merge commits, or unusual merges (such as fast-forward pushes without a merge commit) can't be replayed reliably. |
 | lease on every push | `push_ref`, `sync_refs` | A commit pushed to the destination during the run would be overwritten. |
 
 ## Commands per phase
 
-- `clone_source`: `git clone --bare $SOURCE_GIT_URL work/src.git`. Bare clones skip GitHub's hidden `refs/pull/*`, which GitHub refuses on push. Each PR head is a merge's second parent, so it is in the clone.
+- `clone_source`: `git clone --bare $SOURCE_GIT_URL work/src.git`, then `git fetch --no-tags $SOURCE_GIT_URL '+refs/pull/*/head:refs/source-pr/*'`. Bare clones skip GitHub's read-only `refs/pull/*`; fetching them into `refs/source-pr/*` (outside `refs/heads` and `refs/tags`, so `sync_refs` never pushes them) gives `check_merges` and `replay_prs` the original head commits of squash- and rebase-merged PRs.
 - `create_target`:
   - For a new destination: `gh repo create DEST --<visibility> --description ...`, then `gh repo edit DEST` with flags built from the source settings, then `gh label clone SOURCE --repo DEST --force`.
   - For an existing one: only `gh label clone SOURCE --repo DEST`.
 - `replay_prs`:
   - **Snapshot and pushes.** `git fetch --prune --no-tags DEST` into `refs/dest/*`. Then `git push --force-with-lease=refs/heads/<branch>:<snapshot> DEST <sha>:refs/heads/<branch>` (through `push_ref`).
-  - **Already copied.** The destination's merged PRs' merge commits, from `gh pr list --state merged --json mergeCommit`.
+  - **Already copied.** The destination's copied PRs' merge SHAs, from `gh pr list --state all --json state,mergeCommit,body` (`COPIED_MERGES_JQ`: `mergeCommit.oid` for `MERGED` PRs, plus the 40-char SHA from the squash/rebase footer for `CLOSED` copies).
   - **Reuse.** An open copy left by an earlier run: `gh pr list --state open --head <branch> --json number,headRefOid`.
-  - **Opening the PR.** The PR comes from `gh api repos/SOURCE/pulls/N --jq '{title, body, head: .head.ref, base: .base.ref}'` and is created with `gh api repos/DEST/pulls --input pr_N.json`. Going through a JSON file keeps the body byte for byte.
-  - **Renumbered copy.** If its number differs, the body with the link comes from `--jq <NOTE_JQ>` and is set with `gh api -X PATCH repos/DEST/pulls/M --input note_N.json` ([update a pull request](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request)).
-  - **Comments.** They come from `gh api repos/SOURCE/issues/N/comments --paginate --jq <COMMENTS_JQ>`, which prints one `{"body": ...}` per line. The ones the copy doesn't have yet are posted with `gh api repos/DEST/issues/M/comments --input -`. They are posted before the merge commit is pushed, so a run that stops later never leaves a merged PR without its comments.
+  - **Opening the PR.** The PR comes from `gh api repos/SOURCE/pulls/N --jq '{title, body, head: .head.ref, base: .base.ref}'` and is created with `gh api repos/DEST/pulls --input pr_N.json`. Going through a JSON file keeps the body byte for byte. For a squash or multi-commit rebase merge, `pr_base` uses the PR's `baseRefOid` (when it is a strict ancestor of the merge commit that doesn't already contain the PR head, falling back to `merge^1`).
+  - **Footer notes.** If the copy's number differs and/or the PR was squash/rebase-merged, `pr_note_jq` builds the body with `_Copied from <url>_` and/or `_Merged in original repository by squash/rebase as <sha>_` and updates it with `gh api -X PATCH repos/DEST/pulls/M --input note_N.json` ([update a pull request](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request)).
+  - **Comments.** They come from `gh api repos/SOURCE/issues/N/comments --paginate --jq <COMMENTS_JQ>`, which prints one `{"body": ...}` per line. The ones the copy doesn't have yet are posted with `gh api repos/DEST/issues/M/comments --input -`. They are posted before the merge commit is pushed, so a run that stops later never leaves a finished PR without its comments.
+  - **Finishing.** After pushing the real merge/squash/rebased commit to the base branch, regular merge PRs wait for `MERGED` (`wait_merged`); squash/rebase PRs are closed with `gh api -X PATCH repos/DEST/pulls/M -f state=closed` (since GitHub can't mark them `MERGED` without changing commit SHAs).
 - `sync_refs`: `fetch_dest`, then one `git push` with one `--force-with-lease` per ref, for refs that are missing or behind and for merged PR branches the source deleted. On a new destination, or one that had no branches before this push, it then runs `gh repo edit DEST --default-branch <source default>` (`set_default_branch`). Before that, the default branch is whichever branch was pushed first. An empty source has no default branch, and GitHub refuses one on an empty repo (HTTP 422), so a copy of an empty source stays empty and gets its default branch in the sync that copies the first commits.
 - `copy_secrets`: `gh secret set --env-file FILE --repo DEST`.
 - `verify`:
   - **Refs.** `fetch_dest` and `ref_state` for every source branch and tag.
-  - **PRs.** For each repo, `gh pr list --json number,mergeCommit,title,state,headRefName,headRefOid,baseRefName,isDraft,comments,body` turned into one line per PR by `PRS_JQ`, with the `Copied from` line removed. Destination lines are matched to source lines by merge commit and compared without the number.
+  - **PRs.** For each repo, `gh pr list --json number,mergeCommit,title,state,headRefName,headRefOid,baseRefName,isDraft,comments,body` turned into one line per PR by `PRS_JQ`, extracting the squash footer SHA for `CLOSED` copies and stripping the copy/squash footer from bodies. Source squash/rebase PRs are expected as `CLOSED` in the destination (regular merge PRs must still be `MERGED`). Destination lines are matched to source lines by merge commit and compared without the number.
   - **The rest.** `gh label list`, `gh repo view --json <settings>` (one `key=value` per line) and `gh secret list`.
 
 All git commands run as `git -c credential.helper= -c 'credential.helper=!gh auth git-credential'`. The empty value resets any configured helpers ([gitcredentials](https://git-scm.com/docs/gitcredentials#_custom_helpers)), so gh's token is used. That token carries the `workflow` scope, which GitHub requires for pushing commits that change `.github/workflows`. Your git config is not modified.
@@ -103,4 +104,4 @@ All git commands run as `git -c credential.helper= -c 'credential.helper=!gh aut
 
 ## What GitHub shows on a replayed PR
 
-The PR page shows "Merged", the original merge commit, and the commits and diff, which are identical. The dates are the time of the copy, and the person who opened and merged it is the account that ran the copy, because the API can't set either. The head branch is deleted, the same as after a normal merge with "Delete branch", so the page offers "Restore branch".
+The PR page shows "Merged" and the original merge commit for merge-commit PRs (or "Closed" with a footer linking the original merge SHA for squash/rebase PRs), and the commits and diff, which are identical. The dates are the time of the copy, and the person who opened and merged it is the account that ran the copy, because the API can't set either. The head branch is deleted, the same as after a normal merge with "Delete branch", so the page offers "Restore branch".

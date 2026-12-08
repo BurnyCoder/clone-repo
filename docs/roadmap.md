@@ -8,12 +8,12 @@ clone-repo only copies what it can reproduce exactly, and `preflight` / `check_m
 | Numbering gaps (deleted issues, discussions) | Create a closed placeholder issue for each missing number. | Placeholders are visible. |
 | Closed, unmerged PRs | Push the head from the source's `refs/pull/N/head` (fetched explicitly, since a bare clone skips it), open the PR, then close it. | None beyond dates. |
 | Open PRs | Same, but leave the PR open and keep its branch, so skip the branch delete. `sync_refs` keeps the branch, since it only deletes merged PR branches. | Dates. |
-| Squash / rebase-merged PRs | Open the PR from `refs/pull/N/head` against the pre-merge base, push the real squash commit, then close the PR with a note naming the merge SHA. | The state is CLOSED instead of MERGED. GitHub only marks merged when the head is in the base. |
+| Fast-forward merges (without a merge commit) | Push the pre-merge `baseRefOid`, push `head`, open the PR, then push `head` to the base branch so GitHub marks it `MERGED`. | Dates. |
 | Fork PRs | Push the head to a namespaced branch such as `pr/N/<branch>`. | The head branch name. |
 | Reviews, labels, assignees, milestones | Labels via `POST /issues/N/labels`. Milestones created first, then assigned. Assignees only if they have access. Review bodies and inline review comments as plain comments with an "originally by" line. | Inline review threads become plain comments. |
 | More than 1000 PRs | Paginate past gh's `--limit 1000`. | None. |
 
-Done already: conversation comments on merged PRs are copied (see [how it works](how-it-works.md#commands-per-phase)).
+Done already: conversation comments on merged PRs and squash/rebase-merged PRs (replayed from `refs/pull/N/head` and closed with a footer naming the merge SHA; see [how it works](how-it-works.md#commands-per-phase)).
 
 ## Other gaps
 
